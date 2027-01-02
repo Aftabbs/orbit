@@ -2,15 +2,28 @@
 Pinecone store implementation for vector operations.
 """
 
+import asyncio
 import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, Optional
-import time
 
 from ..base.base_vector_store import BaseVectorStore
 from ..base.base_store import StoreConfig, StoreStatus
 from utils.vector_utils import DIMENSION_MISMATCH_PATTERN
 
 logger = logging.getLogger(__name__)
+
+# The Pinecone client is synchronous, so each call runs on a thread. It gets its own
+# pool: asyncio's default pool is shared with LLM calls that can hold every thread
+# for a whole generation.
+_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="orbit-pinecone")
+
+
+async def _run_blocking(func: Callable, *args, **kwargs) -> Any:
+    """Run a blocking Pinecone client call on the Pinecone thread pool."""
+    return await asyncio.get_running_loop().run_in_executor(_executor, partial(func, *args, **kwargs))
 
 
 class PineconeStore(BaseVectorStore):
@@ -109,7 +122,7 @@ class PineconeStore(BaseVectorStore):
                 return False
 
             # Try to list indexes as a health check
-            self._client.list_indexes()
+            await _run_blocking(self._client.list_indexes)
             return True
 
         except Exception as e:  # noqa: BLE001 - Pinecone SDK call with an unstable, version-dependent exception hierarchy; must not crash the vector-store boundary
@@ -150,7 +163,7 @@ class PineconeStore(BaseVectorStore):
 
             # Get or create index reference
             if not self._index or self._index._config.index_name != index_name:
-                self._index = self._client.Index(index_name)
+                self._index = await _run_blocking(self._client.Index, index_name)
 
             # Prepare vectors for upsert
             vectors_to_upsert = []
@@ -184,7 +197,7 @@ class PineconeStore(BaseVectorStore):
                 vectors_to_upsert.append(vector_data)
 
             # Upsert vectors to Pinecone
-            self._index.upsert(vectors=vectors_to_upsert, namespace=self.namespace)
+            await _run_blocking(self._index.upsert, vectors=vectors_to_upsert, namespace=self.namespace)
 
             logger.debug(f"Added {len(vectors)} vectors to Pinecone index {index_name}")
             return True
@@ -227,10 +240,10 @@ class PineconeStore(BaseVectorStore):
 
             # Get or create index reference
             if not self._index or self._index._config.index_name != index_name:
-                self._index = self._client.Index(index_name)
+                self._index = await _run_blocking(self._client.Index, index_name)
 
             # Perform search
-            search_results = self._index.query(
+            search_results = await _run_blocking(self._index.query,
                 vector=query_vector,
                 top_k=limit,
                 include_metadata=True,
@@ -291,10 +304,10 @@ class PineconeStore(BaseVectorStore):
 
             # Get or create index reference
             if not self._index or self._index._config.index_name != index_name:
-                self._index = self._client.Index(index_name)
+                self._index = await _run_blocking(self._client.Index, index_name)
 
             # Fetch vector
-            result = self._index.fetch(ids=[vector_id], namespace=self.namespace)
+            result = await _run_blocking(self._index.fetch, ids=[vector_id], namespace=self.namespace)
 
             if vector_id in result.get('vectors', {}):
                 vector_data = result['vectors'][vector_id]
@@ -335,7 +348,7 @@ class PineconeStore(BaseVectorStore):
 
             # Get or create index reference
             if not self._index or self._index._config.index_name != index_name:
-                self._index = self._client.Index(index_name)
+                self._index = await _run_blocking(self._client.Index, index_name)
 
             # Pinecone uses upsert for updates
             update_data = {"id": vector_id}
@@ -346,7 +359,7 @@ class PineconeStore(BaseVectorStore):
             if metadata:
                 update_data["metadata"] = metadata
 
-            self._index.upsert(vectors=[update_data], namespace=self.namespace)
+            await _run_blocking(self._index.upsert, vectors=[update_data], namespace=self.namespace)
 
             logger.debug(f"Updated vector {vector_id} in Pinecone index {index_name}")
             return True
@@ -376,9 +389,9 @@ class PineconeStore(BaseVectorStore):
 
             # Get or create index reference
             if not self._index or self._index._config.index_name != index_name:
-                self._index = self._client.Index(index_name)
+                self._index = await _run_blocking(self._client.Index, index_name)
 
-            self._index.delete(ids=[vector_id], namespace=self.namespace)
+            await _run_blocking(self._index.delete, ids=[vector_id], namespace=self.namespace)
 
             logger.debug(f"Deleted vector {vector_id} from Pinecone index {index_name}")
             return True
@@ -405,7 +418,7 @@ class PineconeStore(BaseVectorStore):
                     return self._collections_cache
 
             # Fetch fresh list
-            indexes = self._client.list_indexes()
+            indexes = await _run_blocking(self._client.list_indexes)
             index_names = [idx.name for idx in indexes]
 
             # Update cache
@@ -431,7 +444,7 @@ class PineconeStore(BaseVectorStore):
 
         try:
             # Try to describe the specific index instead of listing all
-            self._client.describe_index(collection_name)
+            await _run_blocking(self._client.describe_index, collection_name)
             return True
         except Exception:  # noqa: BLE001 - Pinecone SDK call with an unstable, version-dependent exception hierarchy; must not crash the vector-store boundary
             # Index doesn't exist or error occurred
@@ -463,7 +476,7 @@ class PineconeStore(BaseVectorStore):
                 return True
 
             # Create index with serverless spec
-            self._client.create_index(
+            await _run_blocking(self._client.create_index,
                 name=collection_name,
                 dimension=dimension,
                 metric=distance_metric,
@@ -475,8 +488,8 @@ class PineconeStore(BaseVectorStore):
 
             # Wait for index to be ready
             logger.info(f"Waiting for Pinecone index {collection_name} to be ready...")
-            while not self._client.describe_index(collection_name).status['ready']:
-                time.sleep(1)
+            while not (await _run_blocking(self._client.describe_index, collection_name)).status['ready']:
+                await asyncio.sleep(1)
 
             # Invalidate cache
             self._collections_cache = None
@@ -503,7 +516,7 @@ class PineconeStore(BaseVectorStore):
 
         try:
             if await self.collection_exists(collection_name):
-                self._client.delete_index(collection_name)
+                await _run_blocking(self._client.delete_index, collection_name)
 
                 # Invalidate cache
                 self._collections_cache = None
@@ -534,10 +547,10 @@ class PineconeStore(BaseVectorStore):
         try:
             # Get or create index reference
             if not self._index or self._index._config.index_name != collection_name:
-                self._index = self._client.Index(collection_name)
+                self._index = await _run_blocking(self._client.Index, collection_name)
 
             # Delete all vectors in the namespace
-            self._index.delete(delete_all=True, namespace=self.namespace)
+            await _run_blocking(self._index.delete, delete_all=True, namespace=self.namespace)
 
             logger.info(f"Cleared Pinecone index {collection_name}")
             return True
@@ -564,13 +577,13 @@ class PineconeStore(BaseVectorStore):
                 logger.warning(f"Index {collection_name} does not exist")
                 return {'error': 'Index not found', 'name': collection_name}
 
-            index_desc = self._client.describe_index(collection_name)
+            index_desc = await _run_blocking(self._client.describe_index, collection_name)
 
             # Get or create index reference to get stats
             if not self._index or self._index._config.index_name != collection_name:
-                self._index = self._client.Index(collection_name)
+                self._index = await _run_blocking(self._client.Index, collection_name)
 
-            stats = self._index.describe_index_stats()
+            stats = await _run_blocking(self._index.describe_index_stats)
 
             return {
                 'name': collection_name,
